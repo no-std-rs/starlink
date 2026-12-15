@@ -1,44 +1,41 @@
-import { badges, BadgeSpec } from "runnerless/v1";
 import {
-  workflow, configuration, event, repo, packages, checks, jobs,
-  OperationRef, OperationRequest, RegistryPublishRequest, WriteResult,
+  badge, BadgeSize, BadgeSource, checks, Delivery, jobs, operation,
+  packages, RegistryPublishRequest, release, repo, workflow,
 } from "runnerless/v1";
 
-const program = workflow().releasePlease();
+const CRATES = ["starlink-core", "starlink-proto", "starlink-cli"];
 
-export function configure(): void {
-  configuration.titlePolicy();
-  badges.define(new BadgeSpec("badge", "medium", "slowest-job"));
-  program.configure();
-  configuration.workflow("crate-publishing", ["workflow_run", "runnerless_completion"]);
-}
+const program = workflow()
+  .titlePolicy()
+  .use(badge("badge", BadgeSize.Medium, BadgeSource.SlowestJob))
+  .use(release.please())
+  .on("crate-publishing", ["workflow_run", "runnerless_completion"], publishCrates);
 
-export function run(): void {
-  program.run();
-  const details = event.details();
-  if (details.get("event").string() == "runnerless_completion") {
-    const names = ["starlink-core", "starlink-proto", "starlink-cli"];
-    for (let i = 0; i < names.length; i++) {
-      const result = jobs.lookup<WriteResult>(new OperationRef<WriteResult>("op:publish-" + names[i]));
-      if (result.ok) {
-        const value = result.value;
-        checks.report("crates-" + names[i], value.get("status").string() == "succeeded"
-          && value.get("value").get("failed").json == "false",
-          "crates.io publication: " + value.get("status").string() + " " + value.get("value").get("error").string());
-      }
+export function configure(): void { program.configure(); }
+export function run(): void { program.run(); }
+
+function publishCrates(d: Delivery): void {
+  if (d.isCompletion()) {
+    for (let i = 0; i < CRATES.length; i++) {
+      const job = jobs.find("publish-" + CRATES[i]);
+      if (job.found) checks.report("crates-" + CRATES[i], job.succeeded(), "crates.io publication: " + job.describe());
     }
     return;
   }
-  if (details.get("event").string() != "workflow_run" || details.get("action").string() != "completed"
-    || details.get("workflowPath").string() != ".github/workflows/publish-release.yml"
-    || details.get("conclusion").string() != "success") return;
+  if (!d.workflowRunSucceeded(".github/workflows/publish-release.yml")) return;
   const version = repo.readText("version.txt", "head").trim();
   const tag = "v" + version;
   if (!packages.releasePublished(tag, version)) return;
-  const core = packages.crates(new OperationRequest("publish-starlink-core"),
-    new RegistryPublishRequest(tag, version).add("starlink-core", "starlink-core-" + version + ".cargo-upload"));
-  const proto = packages.crates(new OperationRequest("publish-starlink-proto").after(core),
-    new RegistryPublishRequest(tag, version).add("starlink-proto", "starlink-proto-" + version + ".cargo-upload"));
-  packages.crates(new OperationRequest("publish-starlink-cli").after(proto),
-    new RegistryPublishRequest(tag, version).add("starlink-cli", "starlink-cli-" + version + ".cargo-upload"));
+  const core = packages.crates(
+    operation("publish-starlink-core"),
+    new RegistryPublishRequest(tag, version).add("starlink-core", "starlink-core-" + version + ".cargo-upload"),
+  );
+  const proto = packages.crates(
+    operation("publish-starlink-proto").after(core),
+    new RegistryPublishRequest(tag, version).add("starlink-proto", "starlink-proto-" + version + ".cargo-upload"),
+  );
+  packages.crates(
+    operation("publish-starlink-cli").after(proto),
+    new RegistryPublishRequest(tag, version).add("starlink-cli", "starlink-cli-" + version + ".cargo-upload"),
+  );
 }
